@@ -1,3 +1,21 @@
+webkit2gtk (2.54.3-1~deb13u1deepin1) unstable; urgency=medium
+
+  * Restore deepin patches dropped by the 2.54.3 upgrade:
+    - 0001-deepin-sw_64-support.diff: add sw64 architecture support
+      (dtoa detection and glib launcher syscall numbers).
+    - fix-ftbfs-gcc12-angle-resource-map.patch: relax the ANGLE
+      ResourceMap static_assert that GCC 12 evaluates in the discarded
+      if constexpr branch.
+  * Build with GCC 12 on all architectures:
+    - Drop the forced clang from debian/rules.
+    - Drop the clang build-dependency from debian/control and
+      debian/control.in. The clang 17 available in crimson cannot
+      compile the WebKit 2.54 CSS value templates.
+  * Drop fix-ftbfs-gcc12-layoutrect-constexpr.patch: the LayoutRect
+    constexpr fix is already included in the 2.54.3 upstream release.
+
+ -- lichenggang <lichenggang@uniontech.com>  Mon, 07 Dec 2026 19:48:34 +0800
+
 webkit2gtk (2.54.3-1~deb13u1) trixie-security; urgency=medium
 
   * Rebuild for trixie-security.
