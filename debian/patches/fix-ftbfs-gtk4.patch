@@ -1,0 +1,17 @@
+From: Alberto Garcia <berto@igalia.com>
+Subject: Fix build with GTK 4 < 4.22
+Bug: https://bugs.webkit.org/show_bug.cgi?id=332157
+Origin: https://github.com/WebKit/WebKit/commit/b3aa62a294153fb345405f0dde0e5765a8e83abf
+Index: webkitgtk/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
+===================================================================
+--- webkitgtk.orig/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
++++ webkitgtk/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
+@@ -3820,7 +3820,7 @@ void webkitWebViewBaseSetCursor(WebKitWe
+ 
+     auto cursorScale = cursor.imageScaleFactor();
+     IntPoint effectiveHotSpot = determineHotSpot(cursor.image().get(), cursor.hotSpot()).scaled(1 / cursorScale);
+-    auto& platformImage = nativeImage->platformImage();
++    auto platformImage = nativeImage->platformImage();
+ 
+ #if USE(GTK4)
+     if (cursorScale != 1) {

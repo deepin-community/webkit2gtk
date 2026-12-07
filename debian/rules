@@ -24,10 +24,18 @@ EXTRA_CMAKE_ARGUMENTS = -DPORT=GTK \
 DH_GENCONTROL_ARGS =
 
 # Enable sysprof profiling integration on available architectures
-ifneq ($(filter amd64 arm64 armel armhf i386 ppc64el riscv64 s390x hppa loong64 powerpc ppc64 sh4,$(DEB_HOST_ARCH)),)
+ifneq ($(filter amd64 arm64 armel armhf i386 ppc64el riscv64 loong64 sh4,$(DEB_HOST_ARCH)),)
 	EXTRA_CMAKE_ARGUMENTS += -DUSE_SYSPROF_CAPTURE=ON
 else
 	EXTRA_CMAKE_ARGUMENTS += -DUSE_SYSPROF_CAPTURE=OFF
+endif
+
+# Skia strongly recommends using clang
+# https://skia.org/docs/user/build/#supported-and-preferred-compilers
+ifneq (,$(filter $(DEB_HOST_ARCH),amd64 arm64 armel arhmf i386 ppc64el riscv64))
+	EXTRA_CMAKE_ARGUMENTS += \
+	   -DCMAKE_C_COMPILER=clang \
+	   -DCMAKE_CXX_COMPILER=clang++
 endif
 
 # The WebKit build scripts look at the CPU to detect the architecture.
@@ -43,15 +51,17 @@ ifeq ($(DEB_BUILD_ARCH_BITS),32)
 	LDFLAGS += -Wl,--no-keep-memory
 endif
 
-# Additional flags to reduce memory usage on some 32-bit
-# architectures (#1125347).
-ifneq (,$(filter $(DEB_HOST_ARCH),hppa m68k powerpc sh4))
+# Additional flags to reduce memory usage (#1125347) and try to avoid
+# some compiler crashes.
+ifneq (,$(filter $(DEB_HOST_ARCH),sh4))
 	CPPFLAGS += -no-integrated-cpp
+	CFLAGS := $(CFLAGS:-O2=-O1)
+	CXXFLAGS := $(CXXFLAGS:-O1=-O1)
 endif
 
 # Try to reduce memory usage even more. This significantly increases
 # the build time, so use only when strictly needed.
-ifneq (,$(filter $(DEB_HOST_ARCH),armhf hppa m68k powerpc sh4 hurd-i386 x32))
+ifneq (,$(filter $(DEB_HOST_ARCH),armhf sh4 hurd-i386 x32))
 	CPPFLAGS += --param ggc-min-expand=10
 endif
 
@@ -110,8 +120,7 @@ endif
 ifeq ($(shell dpkg-vendor --is Ubuntu && echo yes) $(DEB_HOST_ARCH), yes i386)
 	EXTRA_CMAKE_ARGUMENTS += -DENABLE_BUBBLEWRAP_SANDBOX=ON
 	DH_GENCONTROL_ARGS += -Vbwrap:Depends="bubblewrap (>= 0.3.1), xdg-dbus-proxy"
-# Disable the bubblewrap sandbox if libseccomp-dev is not available
-else ifeq ($(shell pkg-config --exists libseccomp && echo yes),yes)
+else ifneq (,$(filter $(DEB_HOST_ARCH),amd64 arm64 armel armhf i386 ppc64el riscv64 loong64 x32))
 	EXTRA_CMAKE_ARGUMENTS += -DENABLE_BUBBLEWRAP_SANDBOX=ON
 	DH_GENCONTROL_ARGS += -Vbwrap:Depends="bubblewrap (>= 0.3.1), xdg-dbus-proxy"
 	DH_GENCONTROL_ARGS += -Vbwrap:Recommends="xdg-desktop-portal-gtk"
@@ -124,14 +133,10 @@ ifeq ($(shell dpkg-vendor --derives-from Ubuntu && echo yes),yes)
 	EXTRA_CMAKE_ARGUMENTS += -DUSER_AGENT_BRANDING="Ubuntu"
 endif
 
-# libavif is not in Ubuntu main
-ifeq ($(shell dpkg-vendor --derives-from Ubuntu && echo yes),yes)
-	EXTRA_CMAKE_ARGUMENTS += -DUSE_AVIF=OFF
-endif
-
 # gstreamer1.0-libav and gstreamer1.0-plugins-bad are not in Ubuntu "main"
 ifeq ($(shell dpkg-vendor --derives-from Ubuntu && echo yes),yes)
 	DH_GENCONTROL_ARGS += -Vgst:Suggests="gstreamer1.0-libav, gstreamer1.0-plugins-bad"
+	DH_GENCONTROL_ARGS += -Vgst:Recommends="gstreamer1.0-plugins-extra"
 else
 	DH_GENCONTROL_ARGS += -Vgst:Recommends="gstreamer1.0-libav, gstreamer1.0-plugins-bad"
 endif

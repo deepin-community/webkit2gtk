@@ -363,8 +363,16 @@ RefPtr<PixelBuffer> GraphicsContextGLANGLE::readPixelsForPaintResults()
     if (!pixelBuffer)
         return nullptr;
     ScopedBufferBinding scopedPixelPackBufferReset(GL_PIXEL_PACK_BUFFER, 0, m_isForWebGL2);
+    // The currently bound read framebuffer always has its color buffer attached at COLOR_ATTACHMENT0.
+    // Force GL_READ_BUFFER back to COLOR_ATTACHMENT0 for the duration of the read so content cannot
+    // make the read fail by setting glReadBuffer(GL_NONE) on the emulated default framebuffer (m_fbo).
+    ScopedReadBuffer scopedReadBuffer(GL_COLOR_ATTACHMENT0, m_isForWebGL2);
     setPackParameters(1, 0, false);
+    updateErrors();
     GL_ReadPixelsRobustANGLE(0, 0, pixelBuffer->size().width(), pixelBuffer->size().height(), GL_RGBA, GL_UNSIGNED_BYTE, pixelBuffer->bytes().size(), nullptr, nullptr, nullptr, pixelBuffer->bytes().data());
+    // The pixel buffer is uninitialized; never return it if the read was rejected for any reason.
+    if (updateErrors())
+        return nullptr;
     return pixelBuffer;
 }
 
@@ -1449,11 +1457,35 @@ void GraphicsContextGLANGLE::flush()
     GL_Flush();
 }
 
+bool GraphicsContextGLANGLE::isDefaultFramebufferBound(GCGLenum target) const
+{
+    // The default framebuffer is emulated with an internal FBO. The internal FBO attachments are
+    // maintained by reshapeFBOs() and the drawing buffer is read back through them, so the
+    // attachment state must not be modifiable through the API.
+    GCGLuint fbo = 0;
+    switch (target) {
+    case GL_FRAMEBUFFER:
+    case GL_DRAW_FRAMEBUFFER:
+        fbo = m_state.boundDrawFBO;
+        break;
+    case GL_READ_FRAMEBUFFER:
+        fbo = m_state.boundReadFBO;
+        break;
+    default:
+        // Invalid target. Let the driver generate the error.
+        return false;
+    }
+    return fbo && (fbo == m_fbo || fbo == m_multisampleFBO || fbo == m_preserveDrawingBufferFBO);
+}
+
 void GraphicsContextGLANGLE::framebufferRenderbuffer(GCGLenum target, GCGLenum attachment, GCGLenum renderbuffertarget, PlatformGLObject buffer)
 {
     if (!makeContextCurrent())
         return;
-
+    if (isDefaultFramebufferBound(target)) {
+        addError(GCGLErrorCode::InvalidOperation);
+        return;
+    }
     GL_FramebufferRenderbuffer(target, attachment, renderbuffertarget, buffer);
 }
 
@@ -1461,7 +1493,10 @@ void GraphicsContextGLANGLE::framebufferTexture2D(GCGLenum target, GCGLenum atta
 {
     if (!makeContextCurrent())
         return;
-
+    if (isDefaultFramebufferBound(target)) {
+        addError(GCGLErrorCode::InvalidOperation);
+        return;
+    }
     GL_FramebufferTexture2D(target, attachment, textarget, texture, level);
     invalidateKnownTextureContent(m_state.currentBoundTexture());
 }
@@ -2627,7 +2662,10 @@ void GraphicsContextGLANGLE::framebufferTextureLayer(GCGLenum target, GCGLenum a
 {
     if (!makeContextCurrent())
         return;
-
+    if (isDefaultFramebufferBound(target)) {
+        addError(GCGLErrorCode::InvalidOperation);
+        return;
+    }
     GL_FramebufferTextureLayer(target, attachment, texture, level, layer);
 }
 
@@ -3116,6 +3154,13 @@ void GraphicsContextGLANGLE::deleteExternalSync(GCGLExternalSync sync)
         addError(GCGLErrorCode::InvalidOperation);
 }
 
+void GraphicsContextGLANGLE::framebufferDiscard(GCGLenum target, std::span<const GCGLenum> attachments)
+{
+    if (!makeContextCurrent())
+        return;
+
+    GL_DiscardFramebufferEXT(target, attachments.size(), attachments.data());
+}
 #endif
 
 void GraphicsContextGLANGLE::multiDrawArraysANGLE(GCGLenum mode, GCGLSpanTuple<const GCGLint, const GCGLsizei> firstsAndCounts)

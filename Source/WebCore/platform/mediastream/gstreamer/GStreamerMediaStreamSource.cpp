@@ -53,6 +53,10 @@
 #include <wtf/glib/WTFGType.h>
 #include <wtf/text/MakeString.h>
 
+#if USE(LIBWEBRTC)
+#include "RealtimeIncomingVideoSource.h"
+#endif
+
 using namespace WebCore;
 
 static GstStaticPadTemplate videoSrcTemplate = GST_STATIC_PAD_TEMPLATE("video_src%u", GST_PAD_SRC, GST_PAD_SOMETIMES,
@@ -473,7 +477,7 @@ public:
         if (!m_track)
             return;
 
-        auto settings = m_track->settings();
+        const auto& settings = m_track->settings();
         m_configuredSize.setWidth(settings.width());
         m_configuredSize.setHeight(settings.height());
 
@@ -636,14 +640,24 @@ private:
             m_trackSource = &(m_track->source());
 
         GRefPtr pad = adoptGRef(gst_element_get_static_pad(m_src.get(), "src"));
+    #if USE(LIBWEBRTC)
+        // The player's key frame requests go to the remote sender, as libwebrtc's own decoders' do.
+        if (m_isIncomingVideoSource) {
+            m_keyFrameRequestPadProbeHandle = PadProbeHandle<RealtimeIncomingVideoSource>::create(downcast<RealtimeIncomingVideoSource>(trackSource), GRefPtr(pad), GST_PAD_PROBE_TYPE_EVENT_UPSTREAM, [](const auto& source, const auto&, auto info) -> GstPadProbeReturn {
+                if (gst_video_event_is_force_key_unit(GST_PAD_PROBE_INFO_EVENT(info)))
+                    source->requestKeyFrame();
+                return GST_PAD_PROBE_OK;
+            });
+        }
+    #endif
         m_upstreamQueryPadProbeHandle = PadProbeHandle<InternalSource>::create(*this, WTF::move(pad), GST_PAD_PROBE_TYPE_QUERY_UPSTREAM, [](const auto& self, const auto&, auto info) -> GstPadProbeReturn {
             auto query = GST_PAD_PROBE_INFO_QUERY(info);
             switch (GST_QUERY_TYPE(query)) {
-#if GST_CHECK_VERSION(1, 22, 0)
+    #if GST_CHECK_VERSION(1, 22, 0)
             case GST_QUERY_SELECTABLE:
                 gst_query_set_selectable(query, TRUE);
                 return GST_PAD_PROBE_HANDLED;
-#endif
+    #endif
             case GST_QUERY_LATENCY: {
                 std::pair<GstClockTime, GstClockTime> latency { GST_CLOCK_TIME_NONE, GST_CLOCK_TIME_NONE };
                 if (self->m_trackSource)
@@ -773,10 +787,7 @@ private:
         m_stream = webkitMediaStreamNew(track());
 
         g_signal_connect_swapped(m_stream.get(), "notify::tags", G_CALLBACK(+[](InternalSource* self) {
-            GRefPtr pad = adoptGRef(gst_element_get_static_pad(self->m_src.get(), "src"));
-            GST_DEBUG_OBJECT(self->m_src.get(), "Pushing tags for %" GST_PTR_FORMAT, self->m_stream.get());
-            gst_pad_push_event(pad.get(), gst_event_new_tag(gst_stream_get_tags(self->m_stream.get())));
-            self->m_hasPushedInitialTags = true;
+            self->m_hasPushedInitialTags = false;
         }), this);
     }
 
@@ -880,6 +891,9 @@ private:
     RefPtr<PadProbeHandle<RealtimeIncomingSourceGStreamer>> m_incomingPadProbeHandle;
 #endif
     RefPtr<PadProbeHandle<InternalSource>> m_upstreamQueryPadProbeHandle;
+#if USE(LIBWEBRTC)
+    RefPtr<PadProbeHandle<RealtimeIncomingVideoSource>> m_keyFrameRequestPadProbeHandle;
+#endif
 };
 
 class PadProbeData final : public ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr<PadProbeData> {
@@ -1147,20 +1161,21 @@ static void webkitMediaStreamSrcConstructed(GObject* object)
 static void webkitMediaStreamSrcDispose(GObject* object)
 {
     auto self = WEBKIT_MEDIA_STREAM_SRC_CAST(object);
-    auto priv = self->priv;
 
     GST_DEBUG_OBJECT(self, "Disposing");
-    while (!priv->sources.isEmpty()) {
-        auto source = priv->sources.takeFirst();
-        callOnMainThreadAndWait([self, source = WTF::move(source)] {
-            webkitMediaStreamSrcCleanup(self, source);
-        });
-    }
+    callOnMainThreadAndWait([self] {
+        auto priv = self->priv;
 
-    if (priv->stream) {
+        while (!priv->sources.isEmpty())
+            webkitMediaStreamSrcCleanup(self, priv->sources.takeFirst());
+
+        if (!priv->stream)
+            return;
+
         priv->stream->removeObserver(*priv->mediaStreamObserver);
+        priv->mediaStreamObserver = nullptr;
         priv->stream = nullptr;
-    }
+    });
 
     G_OBJECT_CLASS(webkit_media_stream_src_parent_class)->dispose(object);
 }

@@ -49,6 +49,17 @@ class OpenXRSwapchain;
 class OpenXRCoordinator final : public PlatformXRCoordinator {
     WTF_MAKE_TZONE_ALLOCATED(OpenXRCoordinator);
     struct RenderState;
+
+    struct Idle {
+    };
+    struct Active {
+        WeakPtr<PlatformXRCoordinatorSessionEventClient> sessionEventClient;
+        WebCore::PageIdentifier pageIdentifier;
+        Box<RenderState> renderState;
+        RefPtr<WorkQueue> renderQueue;
+        bool didStart { false };
+    };
+    enum class PollResult : bool;
 public:
     OpenXRCoordinator();
     virtual ~OpenXRCoordinator();
@@ -59,7 +70,8 @@ public:
     void createLayerProjection(uint32_t, uint32_t, bool, CompletionHandler<void(std::optional<PlatformXR::LayerInfo>)>&&) override;
 
 #if ENABLE(WEBXR_LAYERS)
-    void createCompositionLayer(PlatformXR::CompositionLayerType, WebCore::IntSize, PlatformXR::LayerLayout, CreateCompositionLayerCallback&&) override;
+    void createCompositionLayer(PlatformXR::CompositionLayerType, WebCore::IntSize, PlatformXR::LayerLayout, PlatformXR::LayerUpdateMode, CreateCompositionLayerCallback&&) override;
+    void deleteLayer(WebPageProxy&, PlatformXR::LayerHandle) override;
 #endif
 
     void startSession(WebPageProxy&, WeakPtr<PlatformXRCoordinatorSessionEventClient>&&, const WebCore::SecurityOriginData&, PlatformXR::SessionMode, const PlatformXR::Device::FeatureList&, std::optional<WebCore::XRCanvasConfiguration>&&) override;
@@ -82,16 +94,6 @@ private:
     void initializeSystem();
     void initializeBlendModes();
     void collectViewConfigurations();
-
-    struct Idle {
-    };
-    struct Active {
-        WeakPtr<PlatformXRCoordinatorSessionEventClient> sessionEventClient;
-        WebCore::PageIdentifier pageIdentifier;
-        Box<RenderState> renderState;
-        RefPtr<WorkQueue> renderQueue;
-        bool didStart { false };
-    };
     using State = Variant<Idle, Active>;
 
     void createSessionIfNeeded();
@@ -100,9 +102,8 @@ private:
     void cleanupInstanceAndAssociatedResources();
     void cleanupSessionAndAssociatedResources();
     bool collectSwapchainFormatsIfNeeded();
-    enum class PollResult : bool;
     PollResult pollEvents();
-    std::unique_ptr<OpenXRSwapchain> createSwapchain(uint32_t width, uint32_t height, bool alpha, uint32_t faceCount = 1) const;
+    std::unique_ptr<OpenXRSwapchain> createSwapchain(uint32_t width, uint32_t height, bool alpha, uint32_t faceCount = 1, PlatformXR::LayerUpdateMode = PlatformXR::LayerUpdateMode::Dynamic) const;
     void createReferenceSpacesIfNeeded(Box<RenderState>);
 #if ENABLE(WEBXR_HIT_TEST)
     XrSpace spaceForHitTest(const PlatformXR::NativeOriginInformation&) const;

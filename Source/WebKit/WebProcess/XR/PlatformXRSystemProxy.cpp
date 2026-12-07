@@ -121,13 +121,18 @@ std::optional<PlatformXR::LayerInfo> PlatformXRSystemProxy::createLayerProjectio
 }
 
 #if ENABLE(WEBXR_LAYERS)
-std::optional<PlatformXR::LayerInfo> PlatformXRSystemProxy::createCompositionLayer(PlatformXR::CompositionLayerType type, WebCore::IntSize size, PlatformXR::LayerLayout layout)
+std::optional<PlatformXR::LayerInfo> PlatformXRSystemProxy::createCompositionLayer(PlatformXR::CompositionLayerType type, WebCore::IntSize size, PlatformXR::LayerLayout layout, PlatformXR::LayerUpdateMode updateMode)
 {
-    auto result = protect(m_page)->sendSync(Messages::PlatformXRSystem::CreateCompositionLayer(type, size, layout));
+    auto result = protect(m_page)->sendSync(Messages::PlatformXRSystem::CreateCompositionLayer(type, size, layout, updateMode));
     if (!result.succeeded())
         return std::nullopt;
     auto [layerInfo] = result.takeReply();
     return layerInfo;
+}
+
+void PlatformXRSystemProxy::deleteLayer(PlatformXR::LayerHandle handle)
+{
+    protect(m_page)->send(Messages::PlatformXRSystem::DeleteLayer(handle));
 }
 #endif
 

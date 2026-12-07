@@ -75,6 +75,16 @@ private:
 
     CSSStyleSheet* NODELETE styleSheet() const final { return m_styleSheet.get(); }
 
+    // CSSStyleSheet::item() lazily creates the child wrappers, so it must not be reached from the
+    // GC marker threads; the sheet is the list's opaque root anyway.
+    WebCoreOpaqueRoot opaqueRootForGCThread() const final
+    {
+        SUPPRESS_UNCOUNTED_LOCAL CSSStyleSheet* styleSheet = m_styleSheet.get();
+        if (!styleSheet)
+            return WebCoreOpaqueRoot { nullptr };
+        return styleSheet->opaqueRootForGCThread();
+    }
+
     SingleThreadWeakPtr<CSSStyleSheet> m_styleSheet;
 };
 DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(StyleSheetCSSRuleList);
@@ -273,7 +283,8 @@ void CSSStyleSheet::forEachStyleScope(NOESCAPE const Function<void(Style::Scope&
         apply(*scope);
         return;
     }
-    for (Ref treeScope : m_adoptingTreeScopes)
+
+    for (const auto& treeScope : copyToVectorOf<Ref<ContainerNode>>(m_adoptingTreeScopes))
         apply(styleScopeFor(treeScope));
 }
 
@@ -289,6 +300,7 @@ WebCoreOpaqueRoot CSSStyleSheet::opaqueRootForGCThread()
     if (m_ownerNode)
         return root(m_ownerNode.get());
     if (SUPPRESS_UNCOUNTED_LOCAL SUPPRESS_UNCHECKED_LOCAL CSSImportRule* ownerRule = m_ownerRule.get()) {
+        Locker ruleLocker { ownerRule->opaqueRootLockForGC() };
         if (auto* parentSheet = ownerRule->parentStyleSheet())
             return parentSheet->opaqueRootForGCThread();
     }
@@ -338,6 +350,8 @@ unsigned CSSStyleSheet::length() const
 
 CSSRule* CSSStyleSheet::item(unsigned index)
 {
+    ASSERT_WITH_SECURITY_IMPLICATION(isMainThread());
+
     unsigned ruleCount = length();
     if (index >= ruleCount)
         return nullptr;
@@ -565,16 +579,31 @@ ExceptionOr<void> CSSStyleSheet::replaceSync(String&& text)
     // Try to use the cache in the case where contents is replaced before the stylesheet is attached to the document.
     if (isDetached() && m_childRuleCSSOMWrappers.isEmpty()) {
         auto key = Style::StyleSheetContentsCache::Key { text, m_contents->parserContext() };
-        auto cachedContents = Style::StyleSheetContentsCache::singleton().get(key);
-        if (cachedContents) {
+        if (RefPtr cachedContents = Style::StyleSheetContentsCache::singleton().get(key)) {
             protect(m_contents)->unregisterClient(this);
-            m_contents = *cachedContents;
+            m_contents = cachedContents.releaseNonNull();
             protect(m_contents)->registerClient(this);
-        } else {
-            protect(m_contents)->parseString(WTF::move(text));
-            if (protect(m_contents)->isCacheable())
-                Style::StyleSheetContentsCache::singleton().add(WTF::move(key), m_contents);
+            return { };
         }
+
+        // Contents that are shared with other stylesheets or published to the cache have to stay
+        // immutable, so parse into fresh contents instead of replacing the rules in place.
+        auto contentsForReplacement = [&] -> Ref<StyleSheetContents> {
+            if (m_contents->hasOneClient() && !m_contents->isInMemoryCache()) {
+                protect(m_contents)->clearRules();
+                return m_contents;
+            }
+            Ref contents = StyleSheetContents::create(m_contents->parserContext());
+            protect(m_contents)->unregisterClient(this);
+            m_contents = contents.copyRef();
+            contents->registerClient(this);
+            contents->checkLoaded();
+            return contents;
+        }();
+
+        contentsForReplacement->parseString(WTF::move(text));
+        if (contentsForReplacement->isCacheable())
+            Style::StyleSheetContentsCache::singleton().add(WTF::move(key), WTF::move(contentsForReplacement));
         return { };
     }
 

@@ -316,7 +316,8 @@ float FontCascade::width(const TextRun& run, SingleThreadWeakHashSet<const Font>
             glyphOverflow = nullptr;
     }
 
-    auto* cacheEntry = fonts()->glyphGeometryCache().add(run, { }, TextShapingContext { *this });
+    Ref fonts = *this->fonts();
+    auto* cacheEntry = fonts->glyphGeometryCache().add(run, { }, TextShapingContext { *this });
     bool callerNeedsFallbackFonts = fallbackFonts;
     bool canUseFallbackFontCacheEntry = !callerNeedsFallbackFonts && !run.rtl();
 
@@ -475,7 +476,8 @@ GlyphData FontCascade::glyphDataForCharacter(char32_t c, bool mirror, FontVarian
 
     auto emojiPolicy = resolvedEmojiPolicy.value_or(resolveEmojiPolicy(m_fontDescription.variantEmoji(), c));
 
-    SUPPRESS_UNCOUNTED_ARG return fonts()->glyphDataForCharacter(c, m_fontDescription, fontSelector(), variant, emojiPolicy);
+    Ref fonts = *this->fonts();
+    return fonts->glyphDataForCharacter(c, m_fontDescription, fontSelector(), variant, emojiPolicy);
 }
 
 

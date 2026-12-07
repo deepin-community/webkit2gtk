@@ -711,6 +711,9 @@ ExceptionOr<Ref<XRWebGLSubImage>> XRWebGLBinding::getSubImage(XRCompositionLayer
 {
     return WTF::switchOn(layer.init(),
         [&](const XRLayerInit& init) -> ExceptionOr<Ref<XRWebGLSubImage>> {
+            if (layer.isDestroyed())
+                return Exception { ExceptionCode::InvalidStateError, "Cannot get a subimage from a destroyed layer."_s };
+
             // FIXME: check that the layer is in the session layers list.
 
             if (layer.isXRProjectionLayer())
@@ -739,6 +742,8 @@ ExceptionOr<Ref<XRWebGLSubImage>> XRWebGLBinding::getSubImage(XRCompositionLayer
 
             if (!validateXRWebGLSubImageCreation(layer, frame))
                 return Exception { ExceptionCode::InvalidStateError, "Validation does not PASS."_s };
+
+            layer.markContentUpdated();
 
             int viewsPerTexture = layout == XRLayerLayout::StereoLeftRight || layout == XRLayerLayout::StereoTopBottom ? 2 : 1;
             Ref viewport = initializeViewport(IntSize(init.viewPixelWidth, init.viewPixelHeight), layout, init.textureType, index, viewsPerTexture);
@@ -779,6 +784,9 @@ ExceptionOr<Ref<XRWebGLSubImage>> XRWebGLBinding::getSubImage(XRCompositionLayer
 
 ExceptionOr<Ref<XRWebGLSubImage>> XRWebGLBinding::getViewSubImage(XRProjectionLayer& layer, const WebXRView& view)
 {
+    if (layer.isDestroyed())
+        return Exception { ExceptionCode::InvalidStateError, "Cannot get a subimage from a destroyed layer."_s };
+
     XRTextureType textureType;
     GCGLenum colorFormat;
     GCGLenum depthFormat;
@@ -815,7 +823,9 @@ ExceptionOr<Ref<XRWebGLSubImage>> XRWebGLBinding::getViewSubImage(XRProjectionLa
         return Exception { ExceptionCode::InvalidStateError, "Cannot get view subimage."_s };
 
     // FIXME: if getViewSubImage() was called previously with the same binding, layer and view, the UA MAY return the same XRWebGLSubImage object as was returned previously.
-    Ref viewport = WebXRViewport::create(rectForView(layer, textureType, view));
+    auto viewRect = rectForView(layer, textureType, view);
+    layer.setViewport(view.eye() == XREye::Right ? 1 : 0, viewRect);
+    Ref viewport = WebXRViewport::create(viewRect);
     auto subImageResult = XRWebGLSubImage::create(WTF::move(viewport), layer);
     if (subImageResult.hasException())
         return subImageResult.releaseException();

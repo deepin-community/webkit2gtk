@@ -1673,6 +1673,7 @@ WebPage::~WebPage()
     WebStorageNamespaceProvider::decrementUseCount(sessionStorageNamespaceIdentifier());
 
 #if ENABLE(GPU_PROCESS) && HAVE(VISIBILITY_PROPAGATION_VIEW)
+    assertIsMainRunLoop();
     if (RefPtr gpuProcessConnection = WebProcess::singleton().existingGPUProcessConnection())
         gpuProcessConnection->destroyVisibilityPropagationContextForPage(*this);
 #endif // ENABLE(GPU_PROCESS)
@@ -4411,6 +4412,17 @@ void WebPage::touchEvent(const WebTouchEvent& touchEvent, CompletionHandler<void
 }
 #endif
 
+#if ENABLE(COORDINATED_TOUCH_EVENTS)
+bool WebPage::dispatchTouchEvent(const WebTouchEvent& event)
+{
+    bool result = false;
+    touchEvent(event, [&](std::optional<WebEventType>, bool handled) {
+        result = handled;
+    });
+    return result;
+}
+#endif
+
 void WebPage::cancelPointer(WebCore::PointerID pointerId, const WebCore::IntPoint& documentPoint)
 {
     m_page->pointerCaptureController().cancelPointer(pointerId, documentPoint);
@@ -4687,6 +4699,10 @@ void WebPage::setActivityState(OptionSet<ActivityState> activityState, ActivityS
         SetForScope currentlyChangingActivityState { m_lastActivityStateChanges, changed };
         page->setActivityState(activityState);
     }
+
+#if PLATFORM(GTK) || PLATFORM(WPE)
+    restoreInputMethodStateAfterPageFocus();
+#endif
 
     protect(drawingArea())->activityStateDidChange(changed, activityStateChangeID, WTF::move(callback));
     WebProcess::singleton().pageActivityStateDidChange(m_identifier, changed);
@@ -5353,6 +5369,7 @@ void WebPage::updatePreferences(const WebPreferencesStore& store)
     m_ipcTestingAPIEnabled = store.getBoolValueForKey(WebPreferencesKey::ipcTestingAPIEnabledKey());
 
     protect(WebProcess::singleton().parentProcessConnection())->setIgnoreInvalidMessageForTesting();
+    assertIsMainRunLoop();
     if (auto* gpuProcessConnection = WebProcess::singleton().existingGPUProcessConnection())
         gpuProcessConnection->connection().setIgnoreInvalidMessageForTesting();
 #if ENABLE(MODEL_PROCESS)
@@ -7508,65 +7525,6 @@ bool WebPage::shouldUseCustomContentProviderForResponse(const ResourceResponse& 
     return m_mimeTypesWithCustomContentProviders.contains(mimeType);
 }
 
-#if PLATFORM(GTK) || PLATFORM(WPE)
-
-static RefPtr<LocalFrame> targetFrameForEditing(WebPage& page)
-{
-    RefPtr targetFrame = page.corePage()->focusController().focusedOrMainFrame();
-    if (!targetFrame)
-        return nullptr;
-
-    Editor& editor = targetFrame->editor();
-    if (!editor.canEdit())
-        return nullptr;
-
-    if (editor.hasComposition()) {
-        // We should verify the parent node of this IME composition node are
-        // editable because JavaScript may delete a parent node of the composition
-        // node. In this case, WebKit crashes while deleting texts from the parent
-        // node, which doesn't exist any longer.
-        if (auto range = editor.compositionRange()) {
-            if (!range->startContainer().isContentEditable())
-                return nullptr;
-        }
-    }
-    return targetFrame;
-}
-
-void WebPage::cancelComposition(const String& compositionString)
-{
-    if (RefPtr targetFrame = targetFrameForEditing(*this))
-        protect(targetFrame->editor())->confirmComposition(compositionString);
-}
-
-void WebPage::deleteSurrounding(int64_t offset, unsigned characterCount)
-{
-    RefPtr targetFrame = targetFrameForEditing(*this);
-    if (!targetFrame)
-        return;
-
-    auto& selection = targetFrame->selection().selection();
-    if (selection.isNone())
-        return;
-
-    auto selectionStart = selection.visibleStart();
-    auto surroundingRange = makeSimpleRange(startOfEditableContent(selectionStart), selectionStart);
-    if (!surroundingRange)
-        return;
-
-    Ref rootNode = surroundingRange->start.container->treeScope().rootNode();
-    auto characterRange = WebCore::CharacterRange(WebCore::characterCount(*surroundingRange) + offset, characterCount);
-    auto selectionRange = resolveCharacterRange(makeRangeSelectingNodeContents(rootNode), characterRange);
-
-    targetFrame->editor().setIgnoreSelectionChanges(true);
-    protect(targetFrame->selection())->setSelection(VisibleSelection(selectionRange));
-    targetFrame->editor().deleteSelectionWithSmartDelete(false);
-    targetFrame->editor().setIgnoreSelectionChanges(false);
-    sendEditorStateUpdate();
-}
-
-#endif
-
 void WebPage::didApplyStyle()
 {
     sendEditorStateUpdate();
@@ -7868,6 +7826,9 @@ void WebPage::elementDidBlur(WebCore::Element& element)
                 protectedThis->send(Messages::WebPageProxy::ElementDidBlur());
 #elif PLATFORM(MAC)
                 protectedThis->send(Messages::WebPageProxy::SetFocusedElementInputType(InputType::None));
+#elif PLATFORM(GTK) || PLATFORM(WPE)
+                RefPtr blurredElement = protectedThis->m_recentlyBlurredElement;
+                protectedThis->resetInputMethodStateAfterBlur(*blurredElement);
 #endif
             }
             protectedThis->m_recentlyBlurredElement = nullptr;
@@ -7892,22 +7853,23 @@ void WebPage::focusedElementDidChangeInputMode(WebCore::Element& element, WebCor
         return;
 
     send(Messages::WebPageProxy::FocusedElementDidChangeInputMode(mode));
+#elif PLATFORM(GTK) || PLATFORM(WPE)
+    UNUSED_PARAM(mode);
+    setInputMethodState(&element);
 #else
     UNUSED_PARAM(mode);
 #endif
 }
 
+#if PLATFORM(IOS_FAMILY)
 void WebPage::focusedSelectElementDidChangeOptions(const WebCore::HTMLSelectElement& element)
 {
-#if PLATFORM(IOS_FAMILY)
     if (m_focusedElement != &element)
         return;
 
     m_updateFocusedElementInformationTimer.restart();
-#else
-    UNUSED_PARAM(element);
-#endif
 }
+#endif
 
 void WebPage::didUpdateComposition()
 {
@@ -8888,10 +8850,8 @@ void WebPage::stopAllURLSchemeTasks()
 void WebPage::registerURLSchemeHandler(WebURLSchemeHandlerIdentifier handlerIdentifier, const String& scheme)
 {
     WEBPAGE_RELEASE_LOG(Process, "registerURLSchemeHandler: Registered handler %" PRIu64 " for the '%s' scheme", handlerIdentifier.toUInt64(), scheme.utf8().data());
-
     WebCore::LegacySchemeRegistry::registerURLSchemeAsHandledBySchemeHandler(scheme);
-    WebProcess::singleton().registerURLSchemeAsCORSEnabled(scheme);
-
+    WebCore::LegacySchemeRegistry::registerURLSchemeAsCORSEnabled(scheme);
     auto schemeResult = m_schemeToURLSchemeHandlerProxyMap.add(scheme, WebURLSchemeHandlerProxy::create(*this, handlerIdentifier));
     m_identifierToURLSchemeHandlerProxyMap.add(handlerIdentifier, Ref { schemeResult.iterator->value }.get());
 }
@@ -9540,6 +9500,7 @@ bool WebPage::usesEphemeralSession() const
 void WebPage::configureLoggingChannel(const String& channelName, WTFLogChannelState state, WTFLogLevel level)
 {
 #if ENABLE(GPU_PROCESS)
+    assertIsMainRunLoop();
     if (RefPtr gpuProcessConnection = WebProcess::singleton().existingGPUProcessConnection())
         gpuProcessConnection->configureLoggingChannel(channelName, state, level);
 #endif

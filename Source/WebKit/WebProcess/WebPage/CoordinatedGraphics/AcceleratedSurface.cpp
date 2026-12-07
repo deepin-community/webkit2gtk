@@ -135,14 +135,8 @@ AcceleratedSurface::~AcceleratedSurface() = default;
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(AcceleratedSurface::RenderTarget);
 
-static uint64_t generateTargetID()
-{
-    static uint64_t identifier = 0;
-    return ++identifier;
-}
-
 AcceleratedSurface::RenderTarget::RenderTarget(AcceleratedSurface& surface, const IntSize& size)
-    : m_id(generateTargetID())
+    : m_id(RendererBufferIdentifier::generate())
     , m_surface(surface)
     , m_size(size)
 {
@@ -168,6 +162,10 @@ void AcceleratedSurface::RenderTarget::createSkiaSurfaceForFramebuffer(unsigned 
     framebufferInfo.fFormat = GL_RGBA8;
     auto backendRenderTarget = GrBackendRenderTargets::MakeGL(m_size.width(), m_size.height(), 0, stencilBits, framebufferInfo);
     auto origin = m_surface->shouldPaintMirrored() ? kBottomLeft_GrSurfaceOrigin : kTopLeft_GrSurfaceOrigin;
+#if USE(WPE_RENDERER)
+    if (m_surface->isLegacyWPERenderer() && !m_surface->window())
+        origin = kTopLeft_GrSurfaceOrigin;
+#endif
     auto properties = FontRenderOptions::singleton().createSurfaceProps();
     m_skiaSurface = SkSurfaces::WrapBackendRenderTarget(display.skiaGrContext(), backendRenderTarget, origin, kRGBA_8888_SkColorType, SkColorSpace::MakeSRGB(), &properties);
 }
@@ -823,7 +821,7 @@ AcceleratedSurface::RenderTarget* AcceleratedSurface::SwapChain::nextTarget()
     return m_lockedTargets[0].get();
 }
 
-void AcceleratedSurface::SwapChain::releaseTarget(uint64_t targetID, UnixFileDescriptor&& releaseFence)
+void AcceleratedSurface::SwapChain::releaseTarget(RendererBufferIdentifier targetID, UnixFileDescriptor&& releaseFence)
 {
 #if USE(WPE_RENDERER)
     ASSERT(m_type != Type::WPEBackend);
@@ -962,7 +960,7 @@ void AcceleratedSurface::visibilityDidChange(bool isVisible)
     m_isVisible = isVisible;
 
     // m_releaseUnusedBuffersTimer is owned by, and fires on, the compositing run loop; it must be
-    // started/stopped there. visibilityDidChange() is called on the main thread (from
+    // created, started and stopped there. visibilityDidChange() is called on the main thread (from
     // ThreadedCompositor::suspend()/resume()), so hop to the compositing run loop.
     RefPtr compositingRunLoop = m_compositingRunLoop;
     if (!compositingRunLoop)
@@ -970,14 +968,24 @@ void AcceleratedSurface::visibilityDidChange(bool isVisible)
 
     compositingRunLoop->dispatch([protectedThis = Ref { *this }, isVisible] {
         auto& timer = protectedThis->m_releaseUnusedBuffersTimer;
-        if (!timer)
+        if (isVisible) {
+            if (timer)
+                timer->stop();
             return;
-        if (isVisible)
-            timer->stop();
-        else {
-            static const Seconds releaseUnusedBuffersDelay = 10_s;
-            timer->startOneShot(releaseUnusedBuffersDelay);
         }
+
+        // Without targets there is nothing to release, or the surface was already invalidated.
+        if (protectedThis->m_swapChain.isEmpty())
+            return;
+
+        if (!timer) {
+            timer = makeUnique<RunLoop::Timer>(RunLoop::currentSingleton(), "AcceleratedSurface::ReleaseUnusedBuffersTimer"_s, protectedThis.ptr(), &AcceleratedSurface::releaseUnusedBuffersTimerFired);
+#if USE(GLIB_EVENT_LOOP)
+            timer->setPriority(RunLoopSourcePriority::ReleaseUnusedResourcesTimer);
+#endif
+        }
+        static const Seconds releaseUnusedBuffersDelay = 10_s;
+        timer->startOneShot(releaseUnusedBuffersDelay);
     });
 }
 
@@ -1014,10 +1022,6 @@ void AcceleratedSurface::didCreateCompositingRunLoop(RunLoop& runLoop)
 #endif
 
     m_compositingRunLoop = &runLoop;
-    m_releaseUnusedBuffersTimer = makeUnique<RunLoop::Timer>(runLoop, "AcceleratedSurface::ReleaseUnusedBuffersTimer"_s, this, &AcceleratedSurface::releaseUnusedBuffersTimerFired);
-#if USE(GLIB_EVENT_LOOP)
-    m_releaseUnusedBuffersTimer->setPriority(RunLoopSourcePriority::ReleaseUnusedResourcesTimer);
-#endif
 #if PLATFORM(GTK) || ENABLE(WPE_PLATFORM)
     WebProcess::singleton().parentProcessConnection()->addMessageReceiver(runLoop, *this, Messages::AcceleratedSurface::messageReceiverName(), m_id);
 #endif
@@ -1032,13 +1036,7 @@ void AcceleratedSurface::willDestroyCompositingRunLoop()
         return;
 #endif
 
-    // m_releaseUnusedBuffersTimer is owned by the compositing run loop and its destructor stops it, so
-    // destroy it on that run loop's thread rather than here on the main thread.
-    if (RefPtr compositingRunLoop = std::exchange(m_compositingRunLoop, nullptr)) {
-        compositingRunLoop->dispatch([protectedThis = Ref { *this }] {
-            protectedThis->m_releaseUnusedBuffersTimer = nullptr;
-        });
-    }
+    m_compositingRunLoop = nullptr;
 #if PLATFORM(GTK) || ENABLE(WPE_PLATFORM)
     WebProcess::singleton().parentProcessConnection()->removeMessageReceiver(Messages::AcceleratedSurface::messageReceiverName(), m_id);
 #endif
@@ -1046,6 +1044,7 @@ void AcceleratedSurface::willDestroyCompositingRunLoop()
 
 void AcceleratedSurface::willDestroyGLContext()
 {
+    m_releaseUnusedBuffersTimer = nullptr;
     m_pendingFrameNotifyTargets.clear();
     m_target = nullptr;
     m_swapChain.reset();
@@ -1185,7 +1184,7 @@ const std::optional<Damage>& AcceleratedSurface::renderTargetDamage()
 #endif
 
 #if PLATFORM(GTK) || ENABLE(WPE_PLATFORM)
-void AcceleratedSurface::releaseBuffer(uint64_t targetID, UnixFileDescriptor&& releaseFence)
+void AcceleratedSurface::releaseBuffer(RendererBufferIdentifier targetID, UnixFileDescriptor&& releaseFence)
 {
 #if USE(WPE_RENDERER)
     ASSERT(m_swapChain.type() != SwapChain::Type::WPEBackend);

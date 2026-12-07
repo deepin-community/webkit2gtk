@@ -4,6 +4,8 @@ Description: Use WTF_CPU_UNKNOWN when building for X32
  Treating the CPU as unknown is perhaps a bit severe, but it allows us
  to get the build done until someone steps up to maintain this
  properly.
+ .
+ Also disable Gigacage in bmalloc, since x32 has 32-bit pointers.
 Forwarded: no
 Index: webkitgtk/Source/WTF/wtf/PlatformCPU.h
 ===================================================================
@@ -35,3 +37,16 @@ Index: webkitgtk/Source/cmake/WebKitCommon.cmake
      elseif (LOWERCASE_CMAKE_SYSTEM_PROCESSOR MATCHES "(x64|x86_64|amd64)")
          # FORCE_32BIT is set in the build script when --32-bit is passed
          # on a Linux/intel 64bit host. This allows us to produce 32bit
+Index: webkitgtk/Source/bmalloc/bmalloc/BPlatform.h
+===================================================================
+--- webkitgtk.orig/Source/bmalloc/bmalloc/BPlatform.h
++++ webkitgtk/Source/bmalloc/bmalloc/BPlatform.h
+@@ -470,7 +470,7 @@
+ 
+ #if ((BOS(DARWIN) || BOS(LINUX)) && \
+     !BUSE(MIMALLOC) && \
+-    (BCPU(X86_64) || (BCPU(ARM64) && !defined(__ILP32__) && (!BPLATFORM(IOS_FAMILY) || BPLATFORM(IOS)))))
++    ((BCPU(X86_64) && !defined(__ILP32__)) || (BCPU(ARM64) && !defined(__ILP32__) && (!BPLATFORM(IOS_FAMILY) || BPLATFORM(IOS)))))
+ #define GIGACAGE_ENABLED 1
+ #else
+ #define GIGACAGE_ENABLED 0

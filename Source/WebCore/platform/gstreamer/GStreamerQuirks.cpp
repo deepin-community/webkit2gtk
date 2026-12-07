@@ -308,15 +308,6 @@ unsigned GStreamerQuirksManager::getAdditionalPlaybinFlags() const
     return flags;
 }
 
-bool GStreamerQuirksManager::shouldParseIncomingLibWebRTCBitStream() const
-{
-    for (auto& quirk : m_quirks) {
-        if (!quirk->shouldParseIncomingLibWebRTCBitStream())
-            return false;
-    }
-    return true;
-}
-
 GRefPtr<GstCaps> GStreamerQuirksManager::videoSinkGLCapsFormat() const
 {
     for (auto& quirk : m_quirks) {
@@ -399,14 +390,6 @@ void GStreamerQuirksManager::setupBufferingPercentageCorrection(MediaPlayerPriva
             quirk->setupBufferingPercentageCorrection(playerPrivate, currentState, newState, WTF::move(element));
             return;
         }
-    }
-}
-
-void GStreamerQuirksManager::processWebAudioSilentBuffer(GstBuffer* buffer) const
-{
-    for (const auto& quirk : m_quirks) {
-        if (quirk->processWebAudioSilentBuffer(buffer))
-            break;
     }
 }
 

@@ -238,7 +238,11 @@ public:
 
     bool allTouchPointsAreReleased() const;
 
-#if USE(LIBWPE) || ENABLE(WPE_PLATFORM)
+#if ENABLE(COORDINATED_TOUCH_EVENTS)
+    void mergeMovedTouchPointsFrom(const WebTouchEvent&);
+#endif
+
+#if PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
     virtual bool isNativeWebTouchEvent() const { return false; }
 #endif
 

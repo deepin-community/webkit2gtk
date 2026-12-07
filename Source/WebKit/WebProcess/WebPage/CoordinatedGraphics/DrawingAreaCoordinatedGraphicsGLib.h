@@ -50,6 +50,10 @@ public:
 
     void fillGLInformation(RenderProcessInfo&&, CompletionHandler<void(RenderProcessInfo&&)>&&);
 
+#if ENABLE(IPC_TESTING_API)
+    uint64_t surfaceIDForTesting() const;
+#endif
+
 private:
     DrawingAreaCoordinatedGraphics(WebPage&, const WebPageCreationParameters&);
 
@@ -102,6 +106,7 @@ private:
 #endif
 
 #if PLATFORM(GTK)
+    void didDiscardBackingStore() override;
     void adjustTransientZoom(double scale, WebCore::FloatPoint origin) override;
     void commitTransientZoom(double scale, WebCore::FloatPoint origin, CompletionHandler<void()>&&) override;
 #endif
@@ -136,3 +141,5 @@ private:
 };
 
 } // namespace WebKit
+
+SPECIALIZE_TYPE_TRAITS_DRAWING_AREA(DrawingAreaCoordinatedGraphics, DrawingAreaType::CoordinatedGraphics)

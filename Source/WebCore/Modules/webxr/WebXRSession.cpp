@@ -46,7 +46,7 @@
 #include "WebXRFrame.h"
 #include "WebXRHitTestSource.h"
 #include "WebXRTransientInputHitTestSource.h"
-#include "WebXRView.h"
+#include "XRCompositionLayer.h"
 #include "XRFrameRequestCallback.h"
 #include "XRGPUProjectionLayerInit.h"
 #include "XRHitTestOptionsInit.h"
@@ -77,7 +77,9 @@ WebXRSession::WebXRSession(Document& document, XRSessionMode mode, PlatformXR::D
     , m_activeRenderState(WebXRRenderState::create(mode))
     , m_viewerReferenceSpace(WebXRReferenceSpace::create(document, *this, XRReferenceSpaceType::Viewer))
     , m_timeOrigin(MonotonicTime::now())
-    , m_views(device.views(mode))
+    , m_views(device.views(mode).map([](auto& viewData) {
+        return View { viewData, UnderlyingView::create() };
+    }))
 {
     device.setTrackingAndRenderingClient(*this);
     if (!m_requestedFeatures.contains(PlatformXR::SessionFeature::WebGPU))
@@ -195,6 +197,11 @@ ExceptionOr<void> WebXRSession::updateRenderState(const XRRenderStateInit& newSt
     // https://www.w3.org/TR/webxrlayers-1/#updaterenderstatechanges
 #if ENABLE(WEBXR_LAYERS)
     else if (newState.layers) {
+        for (auto& layer : *newState.layers) {
+            if (layer->isDestroyed())
+                return Exception { ExceptionCode::InvalidStateError, "Cannot set a destroyed layer in the layers list."_s };
+        }
+
         if (!m_requestedFeatures.contains(PlatformXR::SessionFeature::Layers) && newState.layers->size() > 1)
             return Exception { ExceptionCode::NotSupportedError, "Cannot set layers when the Layers feature is not enabled for this session."_s };
 
@@ -374,10 +381,13 @@ IntSize WebXRSession::recommendedWebGLFramebufferResolution() const
 // https://immersive-web.github.io/webxr/#view-viewport-modifiable
 bool WebXRSession::supportsViewportScaling() const
 {
-    RefPtr device { m_device };
-    ASSERT(device);
-    // Only immersive sessions support viewport scaling.
-    return isImmersive(m_mode) && device && device->supportsViewportScaling();
+    if (!m_activeRenderState)
+        return false;
+    if (RefPtr baseLayer = m_activeRenderState->baseLayer())
+        return baseLayer->supportsViewportScaling();
+    return m_activeRenderState->layers().containsIf([](auto& layer) {
+        return layer->supportsViewportScaling();
+    });
 }
 
 bool WebXRSession::isPositionEmulated() const
@@ -599,8 +609,10 @@ void WebXRSession::applyPendingRenderState()
         if (baseLayer->isCompositionEnabled())
             m_requestData->activeLayerHandles.append(baseLayer->layerHandle());
     } else {
-        for (Ref layer : m_activeRenderState->layers())
-            m_requestData->activeLayerHandles.append(layer->layerHandle());
+        for (Ref layer : m_activeRenderState->layers()) {
+            if (!layer->isDestroyed())
+                m_requestData->activeLayerHandles.append(layer->layerHandle());
+        }
     }
 }
 
@@ -716,7 +728,7 @@ void WebXRSession::onFrame(PlatformXR::FrameData&& frameData)
         // FIXME: implement.
 
         // FIXME: I moved step 7 before 6 because of https://github.com/immersive-web/webxr/issues/1164
-        // 7.If session’s pending render state is not null, apply the pending render state.
+        // Render state updates requested while a frame is running are applied at the end of it, so only updates requested between frames are still pending here.
         if (session.m_pendingRenderState)
             session.applyPendingRenderState();
 
@@ -733,8 +745,10 @@ void WebXRSession::onFrame(PlatformXR::FrameData&& frameData)
                     session.m_activeRenderState->baseLayer()->startFrame(session.m_frameData);
 #if ENABLE(WEBXR_LAYERS)
                 else if (session.m_activeRenderState->layers().size()) {
-                    for (Ref layer : session.m_activeRenderState->layers())
-                        layer->startFrame(session.m_frameData);
+                    for (Ref layer : session.m_activeRenderState->layers()) {
+                        if (!layer->isDestroyed())
+                            layer->startFrame(session.m_frameData);
+                    }
                 }
 #endif
             }
@@ -783,14 +797,19 @@ void WebXRSession::onFrame(PlatformXR::FrameData&& frameData)
                 frameLayers.append(session.m_activeRenderState->baseLayer()->endFrame());
 #if ENABLE(WEBXR_LAYERS)
             else if (!session.m_activeRenderState->layers().isEmpty()) {
-                for (Ref layer : session.m_activeRenderState->layers())
-                    frameLayers.append(layer->endFrame());
+                for (Ref layer : session.m_activeRenderState->layers()) {
+                    if (!layer->isDestroyed())
+                        frameLayers.append(layer->endFrame());
+                }
             }
 #endif
 
             if (RefPtr device = session.m_device)
                 device->submitFrame(WTF::move(frameLayers));
         }
+
+        if (session.m_pendingRenderState)
+            session.applyPendingRenderState();
 
         session.requestFrameIfNeeded();
     });
@@ -965,6 +984,36 @@ unsigned WebXRSession::maxRenderLayers() const
 {
     RefPtr device { m_device };
     return device ? device->maxRenderLayers() : 0;
+}
+
+void WebXRSession::layerDestroyed(const XRCompositionLayer& layer)
+{
+    auto handle = layer.layerHandle();
+
+    if (RefPtr device = this->device())
+        device->deleteLayer(handle);
+
+    auto containsLayer = [handle](const WebXRRenderState& state) {
+        return state.layers().containsIf([handle](auto& stateLayer) {
+            return stateLayer->layerHandle() == handle;
+        });
+    };
+
+    // https://www.w3.org/TR/webxrlayers-1/#dom-xrcompositionlayer-destroy steps 5 to 8.
+    if (!m_pendingRenderState) {
+        if (!containsLayer(*m_activeRenderState))
+            return;
+        m_pendingRenderState = m_activeRenderState->clone();
+    }
+
+    if (!containsLayer(*m_pendingRenderState))
+        return;
+
+    auto layers = m_pendingRenderState->layers();
+    layers.removeAllMatching([handle](auto& stateLayer) {
+        return stateLayer->layerHandle() == handle;
+    });
+    m_pendingRenderState->setLayers(layers);
 }
 #endif
 

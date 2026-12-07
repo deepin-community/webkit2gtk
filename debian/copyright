@@ -172,6 +172,7 @@ Copyright: 1999 Antti Koivisto <koivisto@kde.org>
            2025 Microsoft Corporation
            2025 Sam Weinig
            2025 Shopify Inc
+           2026 Albert Peschar
            2026 Anthropic PBC
            2026 Suraj Thanugundla <contact@surajt.com>
            2026 saku
@@ -797,6 +798,11 @@ License: BSD-3-clause-canon
 Files: Source/WebCore/html/HTMLUnknownElement.h
 Copyright: 2011 Code Aurora Forum
 License: BSD-3-clause-code-aurora
+
+Files: Source/ThirdParty/ANGLE/WebKit/dawn/webgpu.h
+       Source/ThirdParty/ANGLE/WebKit/webgpu/webgpu.h
+Copyright: 2022 The Dawn & Tint Authors
+License: BSD-3-clause-copyright-holder
 
 Files: Source/WebGPU/WebGPU/WebGPU.h
 Copyright: 2019 WebGPU native developers
@@ -1437,7 +1443,8 @@ License: BSD-3-clause-jochen-kalmbach
 Files: Source/JavaScriptCore/inspector/InspectorTarget.cpp
        Source/WebKit/NetworkProcess/NetworkDataTaskDataURL.cpp
        Source/WebKit/NetworkProcess/NetworkDataTaskDataURL.h
-Copyright: 2019, 2023 Microsoft Corporation
+       Tools/TestWebKitAPI/Tests/WebCore/glib/BitmapTexturePool.cpp
+Copyright: 2019, 2023, 2026 Microsoft Corporation
 License: BSD-3-clause-microsoft
 
 Files: Source/WebCore/css/CSSSupportsRule.cpp
@@ -1808,7 +1815,7 @@ Files: Source/JavaScriptCore/API/JSAPIValueWrapper.cpp
        Source/WTF/wtf/glib/SocketConnection.h
        Source/WTF/wtf/glib/SysprofAnnotator.h
        Source/WTF/wtf/glib/WTFGType.h
-       Source/WTF/wtf/linux/RealTimeThreads.h
+       Source/WTF/wtf/linux/HighPriorityThreads.h
        Source/WTF/wtf/text/ASCIIFastPath.h
        Source/WTF/wtf/text/AtomString.cpp
        Source/WTF/wtf/text/AtomString.h

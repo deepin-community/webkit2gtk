@@ -84,6 +84,12 @@ WebDriverService::~WebDriverService()
 #if ENABLE(WEBDRIVER_BIDI)
     SessionHost::removeBrowserTerminatedObserver(m_browserTerminatedObserver);
 #endif
+
+    // As the runloop is already gone, just explicitly cancel the pending
+    // CompletionHandlers to avoid ASSERTs when they're destructed without
+    // being called.
+    for (auto& request : m_pendingRequests)
+        request = nullptr;
 }
 
 static void printUsageStatement(const char* programName)
@@ -92,7 +98,11 @@ static void printUsageStatement(const char* programName)
     SAFE_PRINTF("  -h,          --help             Prints this help message\n");
     SAFE_PRINTF("  -p <port>,   --port=<port>      Port number the driver will use\n");
     SAFE_PRINTF("               --host=<host>      Host IP the driver will use, or either 'local' or 'all' (default: 'local')\n");
+#if !PLATFORM(COCOA)
+    SAFE_PRINTF("               --allow-hosts=<host>[,<host>...]       Additional hostnames, without port, to accept in the Host header (localhost and IP addresses are always accepted)\n");
+    SAFE_PRINTF("               --allow-origins=<origin>[,<origin>...] Origins, as <scheme>://<host>[:<port>], to accept in the Origin header (requests with any other Origin are rejected)\n");
     SAFE_PRINTF("  -t <ip:port> --target=<ip:port> Target IP and port\n");
+#endif
 #if ENABLE(WEBDRIVER_BIDI)
     SAFE_PRINTF("               --bidi-port=<port>        Port number to use for BiDi's WebSocket connections\n");
 #endif
@@ -106,6 +116,11 @@ int WebDriverService::run(int argc, char** argv)
 {
     String portString;
     std::optional<String> host;
+#if !PLATFORM(COCOA)
+    // minidriver has its own loopback-only checks of the Host and Origin headers.
+    Vector<String> allowedHosts;
+    Vector<URL> allowedOrigins;
+#endif
 #if ENABLE(WEBDRIVER_BIDI)
     String bidiPortString;
 #endif
@@ -139,6 +154,29 @@ int WebDriverService::run(int argc, char** argv)
             host = arg.subspan(hostArgument.size());
             continue;
         }
+
+#if !PLATFORM(COCOA)
+        static constexpr auto allowHostsArgument = "--allow-hosts="_span;
+        if (spanHasPrefix(arg, allowHostsArgument)) {
+            allowedHosts.appendVector(String { arg.subspan(allowHostsArgument.size()) }.split(','));
+            continue;
+        }
+
+        static constexpr auto allowOriginsArgument = "--allow-origins="_span;
+        if (spanHasPrefix(arg, allowOriginsArgument)) {
+            for (auto& originString : String { arg.subspan(allowOriginsArgument.size()) }.split(',')) {
+                URL origin { originString };
+                bool isOrigin = origin.isValid() && origin.protocolIsInHTTPFamily() && origin.path() == "/"_s
+                    && !origin.hasQuery() && !origin.hasFragmentIdentifier() && !origin.hasCredentials();
+                if (!isOrigin) {
+                    SAFE_FPRINTF(stderr, "Invalid origin %s in --allow-origins, expected <scheme>://<host>[:<port>]\n", originString.utf8());
+                    return EXIT_FAILURE;
+                }
+                allowedOrigins.append(WTF::move(origin));
+            }
+            continue;
+        }
+#endif
 
 #if ENABLE(WEBDRIVER_BIDI)
         static constexpr auto bidiPortArgument = "--bidi-port="_span;
@@ -222,6 +260,11 @@ int WebDriverService::run(int argc, char** argv)
         RELEASE_LOG_INFO(WebDriverClassic, "%s starting: http=%s:%d", programNameStr.data(), hostStr.data(), *port);
     else
         RELEASE_LOG_INFO(WebDriverClassic, "%s starting: http=%s:%d target=%s:%d", programNameStr.data(), hostStr.data(), *port, m_targetAddress.utf8().data(), m_targetPort);
+#endif
+
+#if !PLATFORM(COCOA)
+    setAllowedHosts(WTF::move(allowedHosts));
+    setAllowedOrigins(WTF::move(allowedOrigins));
 #endif
 
     if (!m_server.listen(host, *port)) {
@@ -380,6 +423,8 @@ bool WebDriverService::findCommand(HTTPMethod method, const String& path, Comman
 void WebDriverService::handleRequest(HTTPRequestHandler::Request&& request, Function<void (HTTPRequestHandler::Response&&)>&& replyHandler)
 {
     Function<void (HTTPRequestHandler::Response&&)> actualReplyHandler = WTF::move(replyHandler);
+
+#if !RELEASE_LOG_DISABLED
     if (LOG_CHANNEL(WebDriverClassic).state != WTFLogChannelState::Off) {
         RELEASE_LOG_INFO(WebDriverClassic, "HTTP request %s %s (body=%zu bytes)", request.method.utf8().data(), request.path.utf8().data(), request.dataLength);
         actualReplyHandler = [startTime = MonotonicTime::now(), replyHandler = WTF::move(actualReplyHandler)](HTTPRequestHandler::Response&& response) mutable {
@@ -387,6 +432,7 @@ void WebDriverService::handleRequest(HTTPRequestHandler::Request&& request, Func
             replyHandler(WTF::move(response));
         };
     }
+#endif
 
     auto method = toCommandHTTPMethod(request.method);
     if (!method) {
@@ -418,9 +464,73 @@ void WebDriverService::handleRequest(HTTPRequestHandler::Request&& request, Func
     for (const auto& parameter : parameters)
         parametersObject->setString(parameter.key, parameter.value);
 
-    ((*this).*handler)(WTF::move(parametersObject), [this, actualReplyHandler = WTF::move(actualReplyHandler)](CommandResult&& result) mutable {
-        sendResponse(WTF::move(actualReplyHandler), WTF::move(result));
+    // Session-less commands should not be enqueued
+    // https://www.w3.org/TR/webdriver2/#processing-model
+    if (!parametersObject->getString("sessionId"_s)) {
+        // When replacing an existing session, though, we should wait as
+        // a normal command in order to avoid leaving the driver/browser
+        // in an inconsistent state.
+        if (handler != &WebDriverService::newSession || !m_replaceOnNewSession) {
+            ((*this).*handler)(WTF::move(parametersObject), [this, actualReplyHandler = WTF::move(actualReplyHandler)](CommandResult&& result) mutable {
+                sendResponse(WTF::move(actualReplyHandler), WTF::move(result));
+            });
+            return;
+        }
+
+        flushRequestQueueWithResult(CommandResult::fail(CommandResult::ErrorCode::InvalidSessionID, "Current session will be replaced."_s));
+    }
+
+    enqueueOrDispatchRequest([this, protectedThis = protect(*this), parametersObject = WTF::move(parametersObject), handler, actualReplyHandler = WTF::move(actualReplyHandler)](std::optional<CommandResult> earlyResult) mutable {
+        if (earlyResult) {
+            sendResponse(WTF::move(actualReplyHandler), WTF::move(earlyResult.value()));
+            // No need to drive the queue forward as earlyResult is used when flushing the queue.
+            return;
+        }
+
+        ((*this).*handler)(WTF::move(parametersObject), [this, protectedThis = protect(*this), actualReplyHandler = WTF::move(actualReplyHandler)](CommandResult&& result) mutable {
+            sendResponse(WTF::move(actualReplyHandler), WTF::move(result));
+            dispatchNextPendingRequest();
+        });
     });
+}
+
+void WebDriverService::enqueueOrDispatchRequest(CompletionHandler<void(std::optional<CommandResult>)>&& request)
+{
+    if (!m_hasRunningRequest) {
+        m_hasRunningRequest = true;
+        request(std::nullopt);
+        return;
+    }
+
+    // Rely on the running request to eventually pump the next event
+    RELEASE_LOG(WebDriverClassic, "WebDriverService::enqueueOrDispatchRequest Already running a command, enqueuing the incoming one");
+    m_pendingRequests.append(WTF::move(request));
+}
+
+void WebDriverService::dispatchNextPendingRequest()
+{
+    // Run on the next iteration to avoid deep recursion in the case of a
+    // sequence of synchronous commands
+    RunLoop::mainSingleton().dispatch([this, protectedThis = protect(*this)] {
+        ASSERT(m_hasRunningRequest);
+        if (m_pendingRequests.isEmpty()) {
+            m_hasRunningRequest = false;
+            return;
+        }
+
+        RELEASE_LOG(WebDriverClassic, "WebDriverService::dispatchNextPendingRequest dispatching next pending request");
+        auto request = m_pendingRequests.takeFirst();
+        m_hasRunningRequest = true;
+        request(std::nullopt);
+    });
+}
+
+void WebDriverService::flushRequestQueueWithResult(CommandResult&& flushResult)
+{
+    auto requestsToFlush = std::exchange(m_pendingRequests, { });
+    for (auto& request : requestsToFlush)
+        request({ flushResult });
+    // Do not clear m_hasRunningRequest as a command might be in flight and we can't interrupt it.
 }
 
 void WebDriverService::sendResponse(Function<void (HTTPRequestHandler::Response&&)>&& replyHandler, CommandResult&& result) const

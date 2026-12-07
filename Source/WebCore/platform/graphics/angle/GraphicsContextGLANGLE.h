@@ -299,6 +299,7 @@ public:
     void bindExternalImage(GCGLenum target, GCGLExternalImage) override;
     GCGLExternalSync createExternalSync(ExternalSyncSource&&) override;
     void deleteExternalSync(GCGLExternalSync) final;
+    void framebufferDiscard(GCGLenum target, std::span<const GCGLenum> attachments) final;
 #endif
     void multiDrawArraysANGLE(GCGLenum mode, GCGLSpanTuple<const GCGLint, const GCGLsizei> firstsAndCounts) final;
     void multiDrawArraysInstancedANGLE(GCGLenum mode, GCGLSpanTuple<const GCGLint, const GCGLsizei, const GCGLsizei> firstsCountsAndInstanceCounts) final;
@@ -422,6 +423,9 @@ protected:
     GCGLenum NODELETE adjustWebGL1TextureInternalFormat(GCGLenum internalformat, GCGLenum format, GCGLenum type);
     void setPackParameters(GCGLint alignment, GCGLint rowLength, GCGLboolean reverseRowOrder);
     bool NODELETE validateClearBufferv(GCGLenum buffer, size_t valuesSize);
+    // Returns true if the framebuffer bound to `target` is one of the internal FBOs that emulate
+    // the default framebuffer.
+    bool isDefaultFramebufferBound(GCGLenum target) const;
     void prepareForDrawingBufferWriteIfBound();
     virtual void prepareForDrawingBufferWrite();
 

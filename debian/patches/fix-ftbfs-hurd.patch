@@ -1,0 +1,54 @@
+From: Alberto Garcia <berto@igalia.com>
+Subject: Fix FTBTS in the Hurd
+Forwarded: no
+Index: webkitgtk/Source/WTF/wtf/generic/MemoryFootprintGeneric.cpp
+===================================================================
+--- webkitgtk.orig/Source/WTF/wtf/generic/MemoryFootprintGeneric.cpp
++++ webkitgtk/Source/WTF/wtf/generic/MemoryFootprintGeneric.cpp
+@@ -33,8 +33,12 @@ namespace WTF {
+ 
+ size_t memoryFootprint()
+ {
++#if OS(HURD)
++    return 0;
++#else
+     auto memoryUse = memoryStatus();
+     return memoryUse.memoryFootprint;
++#endif
+ }
+ 
+ } // namespace WTF
+Index: webkitgtk/Source/WTF/wtf/InlineASM.h
+===================================================================
+--- webkitgtk.orig/Source/WTF/wtf/InlineASM.h
++++ webkitgtk/Source/WTF/wtf/InlineASM.h
+@@ -43,7 +43,7 @@
+ #define THUMB_FUNC_PARAM(name)
+ #endif
+ 
+-#if (OS(LINUX) || OS(FREEBSD) || OS(HAIKU) || OS(QNX)) && CPU(X86_64)
++#if (OS(LINUX) || OS(FREEBSD) || OS(HAIKU) || OS(HURD) || OS(QNX)) && CPU(X86_64)
+ #define GLOBAL_REFERENCE(name) #name "@plt"
+ #elif OS(LINUX) && CPU(X86) && defined(__PIC__)
+ #define GLOBAL_REFERENCE(name) SYMBOL_STRING(name) "@plt"
+@@ -68,6 +68,7 @@
+     || OS(FUCHSIA)             \
+     || OS(HAIKU)               \
+     || OS(HPUX)                \
++    || OS(HURD)                \
+     || OS(NETBSD)              \
+     || OS(OPENBSD)             \
+     || OS(QNX)
+Index: webkitgtk/Source/WebKit/UIProcess/API/glib/WebKitProtocolHandler.cpp
+===================================================================
+--- webkitgtk.orig/Source/WebKit/UIProcess/API/glib/WebKitProtocolHandler.cpp
++++ webkitgtk/Source/WebKit/UIProcess/API/glib/WebKitProtocolHandler.cpp
+@@ -757,7 +757,7 @@
+         if (hasEGLContext)
+             addEGLInfo(hardwareAccelerationObject);
+     } else {
+-#if PLATFORM(GTK)
++#if PLATFORM(GTK) && USE(LIBDRM)
+         addTableRow(hardwareAccelerationObject, "Buffer format"_s, renderBufferDescription(request));
+ #endif
+     }
