@@ -20,6 +20,7 @@
 
 #include "config.h"
 #include "GStreamerCommon.h"
+#include "LegacySchemeRegistry.h"
 
 #if USE(GSTREAMER)
 
@@ -42,7 +43,6 @@
 #include <mutex>
 #include <wtf/FileSystem.h>
 #include <wtf/HashMap.h>
-#include <wtf/MallocSpan.h>
 #include <wtf/MediaTime.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/PrintStream.h>
@@ -330,7 +330,8 @@ bool isProtocolAllowed(const WTF::URL& url)
     }
 
     auto protocol = url.protocol().toString().convertToLowercaseWithoutLocale();
-    bool isAllowed = allowedProtocols.contains(protocol);
+    bool isAllowed = !protocol.isEmpty() && (allowedProtocols.contains(protocol)
+        || LegacySchemeRegistry::schemeIsHandledBySchemeHandler(protocol));
 
     GST_DEBUG("URL: %s", url.string().utf8().data());
     GST_DEBUG("Requested protocol: %s (allowed: %s)", protocol.utf8().data(), isAllowed ? "yes" : "no");
@@ -450,31 +451,11 @@ Vector<String> extractGStreamerOptionsFromCommandLine()
     return options;
 }
 
-bool ensureGStreamerInitializedNonWebProcess()
-{
-    RELEASE_ASSERT(!isInWebProcess());
-
-    static std::once_flag onceFlag;
-    static bool isGStreamerInitialized;
-    std::call_once(onceFlag, [] {
-#if OS(ANDROID)
-        gst_registry_fork_set_enabled(FALSE);
-#endif
-
-        GUniqueOutPtr<GError> error;
-        isGStreamerInitialized = gst_init_check(nullptr, nullptr, &error.outPtr());
-        ASSERT_WITH_MESSAGE(isGStreamerInitialized, "GStreamer initialization failed: %s", error ? error->message : "unknown error occurred");
-        GST_DEBUG_CATEGORY_INIT(webkit_gst_common_debug, "webkitcommon", 0, "WebKit Common utilities");
-    });
-
-    return isGStreamerInitialized;
-}
-
 bool ensureGStreamerInitialized()
 {
     // WARNING: Please note this function can be called from any thread, for instance when creating
     // a WebCodec element from a JS Worker.
-    RELEASE_ASSERT(isInWebProcess());
+    RELEASE_ASSERT(isInWebProcess() || !isInAuxiliaryProcess());
     static std::once_flag onceFlag;
     static bool isGStreamerInitialized;
     std::call_once(onceFlag, [] {
@@ -864,7 +845,7 @@ GstMappedFrame::GstMappedFrame(GstMappedFrame&& other)
     std::swap(m_frame, other.m_frame);
     other.m_frame.buffer = nullptr;
     std::swap(m_alignment, other.m_alignment);
-    std::swap(m_planeSizes, other.m_planeSizes);
+    std::swap(m_planeHeights, other.m_planeHeights);
 }
 
 GstMappedFrame::GstMappedFrame(const GRefPtr<GstSample>& sample, GstMapFlags flags)
@@ -877,7 +858,11 @@ GstMappedFrame::GstMappedFrame(const GRefPtr<GstSample>& sample, GstMapFlags fla
         return;
 
     gst_video_alignment_reset(&m_alignment);
-    gst_video_info_align_full(&info, &m_alignment, m_planeSizes.data());
+    std::array<size_t, GST_VIDEO_MAX_PLANES> planeSizes { };
+    gst_video_info_align_full(&info, &m_alignment, planeSizes.data());
+    std::span strides { info.stride };
+    for (unsigned i = 0; i < GST_VIDEO_INFO_N_PLANES(&info); ++i)
+        m_planeHeights[i] = strides[i] ? planeSizes[i] / strides[i] : 0;
 }
 
 GstMappedFrame::~GstMappedFrame()
@@ -959,7 +944,7 @@ int GstMappedFrame::planeStride(uint32_t planeIndex) const
 size_t GstMappedFrame::planeHeight(uint32_t planeIndex) const
 {
     RELEASE_ASSERT(isValid());
-    return GST_VIDEO_INFO_PLANE_HEIGHT(&m_frame.info, planeIndex, m_planeSizes.data());
+    return m_planeHeights[planeIndex];
 }
 
 #if USE(GSTREAMER_GL)
@@ -1028,43 +1013,38 @@ GstAudioInfo* GstMappedAudioBuffer::info()
     return &m_buffer.info;
 }
 
-template<typename T> Vector<std::span<T>> GstMappedAudioBuffer::samples(size_t offset) const
+template<typename T> Vector<Vector<T>> GstMappedAudioBuffer::samples(size_t frameOffset) const
 {
     RELEASE_ASSERT(m_isValid);
     if (!m_isValid)
-        return Vector<std::span<T>> { };
+        return { };
 
-    auto planeCount = static_cast<uint32_t>(GST_AUDIO_INFO_CHANNELS(&m_buffer.info));
-    auto planeSizeTotal = m_buffer.n_samples * GST_AUDIO_INFO_BPS(&m_buffer.info);
+    RELEASE_ASSERT(static_cast<size_t>(GST_AUDIO_INFO_BPS(&m_buffer.info)) == sizeof(T));
+    size_t channelCount = GST_AUDIO_INFO_CHANNELS(&m_buffer.info);
+    size_t frameCount = m_buffer.n_samples;
+    frameOffset = std::min(frameOffset, frameCount);
+    auto planes = unsafeMakeSpan(m_buffer.planes, GST_AUDIO_BUFFER_N_PLANES(&m_buffer));
 
+    // FIXME: PlatformRawAudioData::copyTo() could convert the samples straight from the mapped buffer instead of copying them here first.
     if (GST_AUDIO_INFO_LAYOUT(&m_buffer.info) == GST_AUDIO_LAYOUT_INTERLEAVED) {
-        auto planeSizeInBytes = (m_buffer.n_samples - offset) * GST_AUDIO_INFO_BPS(&m_buffer.info);
-        Vector<std::span<T>> result;
-        result.reserveInitialCapacity(planeCount);
-        for (uint32_t i = 0; i < planeCount; i++) {
-            auto plane = MallocSpan<T>::malloc(planeSizeInBytes);
-            result.append(plane.leakSpan());
-        }
-
-        auto inputSpan = unsafeMakeSpan(reinterpret_cast<T*>(m_buffer.planes[0]), planeSizeTotal * planeCount);
-        for (uint32_t s = offset; s < m_buffer.n_samples; s++) {
-            for (uint32_t c = 0; c < planeCount; c++)
-                result[c][s - offset] = inputSpan[s * planeCount + c];
-        }
-        return result;
+        auto samples = unsafeMakeSpan(static_cast<const T*>(planes[0]), frameCount * channelCount);
+        return Vector<Vector<T>>(channelCount, [&](size_t channel) {
+            return Vector<T>(frameCount - frameOffset, [&](size_t frame) {
+                return samples[(frameOffset + frame) * channelCount + channel];
+            });
+        });
     }
 
     RELEASE_ASSERT(GST_AUDIO_INFO_LAYOUT(&m_buffer.info) == GST_AUDIO_LAYOUT_NON_INTERLEAVED);
-    return Vector<std::span<T>> { planeCount, [&](auto index) {
-        auto totalData = unsafeMakeSpan(reinterpret_cast<T*>(m_buffer.planes[index]), planeSizeTotal);
-        return totalData.subspan(offset);
-    } };
+    return Vector<Vector<T>>(channelCount, [&](size_t channel) {
+        return Vector<T>(unsafeMakeSpan(static_cast<const T*>(planes[channel]), frameCount).subspan(frameOffset));
+    });
 }
 
-template Vector<std::span<uint8_t>> GstMappedAudioBuffer::samples(size_t) const;
-template Vector<std::span<int16_t>> GstMappedAudioBuffer::samples(size_t) const;
-template Vector<std::span<int32_t>> GstMappedAudioBuffer::samples(size_t) const;
-template Vector<std::span<float>> GstMappedAudioBuffer::samples(size_t) const;
+template Vector<Vector<uint8_t>> GstMappedAudioBuffer::samples(size_t) const;
+template Vector<Vector<int16_t>> GstMappedAudioBuffer::samples(size_t) const;
+template Vector<Vector<int32_t>> GstMappedAudioBuffer::samples(size_t) const;
+template Vector<Vector<float>> GstMappedAudioBuffer::samples(size_t) const;
 
 static GQuark customMessageHandlerQuark()
 {
