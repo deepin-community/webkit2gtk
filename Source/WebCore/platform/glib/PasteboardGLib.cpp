@@ -127,6 +127,8 @@ void Pasteboard::writeString(const String& type, const String& data)
     switch (selectionDataTypeFromHTMLClipboardType(type)) {
     case ClipboardDataTypeURIList:
     case ClipboardDataTypeURL:
+        if (URL { data }.protocolIsFile())
+            break;
         m_selectionData->setURIList(data);
         break;
     case ClipboardDataTypeMarkup:
@@ -521,7 +523,13 @@ void Pasteboard::writeCustomData(const Vector<PasteboardCustomData>& data)
         return;
     }
 
-    m_changeCount = platformStrategies()->pasteboardStrategy()->writeCustomData(data, m_name, context());
+    auto sanitizedData = data;
+    for (auto& customData : sanitizedData) {
+        if (URL { customData.readString("text/uri-list"_s) }.protocolIsFile())
+            customData.clear("text/uri-list"_s);
+    }
+
+    m_changeCount = platformStrategies()->pasteboardStrategy()->writeCustomData(sanitizedData, m_name, context());
 }
 
 void Pasteboard::write(const Color&)

@@ -21,6 +21,10 @@ function onDidLoad() {
 }
 
 function onDidHashChange() {
+    if (window.clearSearch) {
+        window.clearSearch();
+    }
+
     // When URL fragment changes to ID of a collapsible section,
     // expand it when it is collapsed.
     // This is useful for clicking section links in the sidebar on the index page.
@@ -148,11 +152,17 @@ function onKeyDown(event) {
     // we avoid the preventDefault(), hence allowing devhelp to use S as mnemonic.
     let potentially_hidden_parent = search_input.closest('.hidden, .devhelp-hidden');
 
-    if (window.getComputedStyle(potentially_hidden_parent).display !== 'none' &&
-        (event.key === "s" || event.key === "S") &&
-        document.activeElement !== search_input) {
-        event.preventDefault();
-        search_input.focus();
+    if (window.getComputedStyle(potentially_hidden_parent).display !== 'none') {
+        if ((event.key === "s" || event.key === "S") &&
+            document.activeElement !== search_input) {
+            event.preventDefault();
+            search_input.focus();
+        } else if (event.key === "Escape" && document.activeElement === search_input) {
+            if (window.clearSearch) {
+                window.clearSearch();
+            }
+            search_input.blur();
+        }
     }
 }
 

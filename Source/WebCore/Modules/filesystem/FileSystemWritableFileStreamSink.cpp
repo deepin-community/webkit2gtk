@@ -183,12 +183,14 @@ void FileSystemWritableFileStreamSink::write(ScriptExecutionContext& context, JS
     }
 }
 
-void FileSystemWritableFileStreamSink::close(JSDOMGlobalObject&)
+void FileSystemWritableFileStreamSink::close(JSDOMGlobalObject&, DOMPromiseDeferred<void>&& promise)
 {
     ASSERT(!m_isClosed);
 
     m_isClosed = true;
-    protect(m_source)->closeWritable(m_identifier, FileSystemWriteCloseReason::Completed);
+    protect(m_source)->closeWritable(m_identifier, FileSystemWriteCloseReason::Completed, [promise = WTF::move(promise)](auto&& result) mutable {
+        promise.settle(WTF::move(result));
+    });
 }
 
 void FileSystemWritableFileStreamSink::abort(JSDOMGlobalObject&, JSC::JSValue, DOMPromiseDeferred<void>&& promise)

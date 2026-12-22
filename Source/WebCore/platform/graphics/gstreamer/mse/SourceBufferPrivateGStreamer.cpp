@@ -72,7 +72,7 @@ Ref<SourceBufferPrivateGStreamer> SourceBufferPrivateGStreamer::create(MediaSour
 SourceBufferPrivateGStreamer::SourceBufferPrivateGStreamer(MediaSourcePrivateGStreamer& mediaSource, const ContentType& contentType)
     : SourceBufferPrivate(mediaSource)
     , m_type(contentType)
-    , m_appendPipeline(makeUnique<AppendPipeline>(*this, *player()))
+    , m_appendPipeline(makeUnique<AppendPipeline>(*this))
 #if !RELEASE_LOG_DISABLED
     , m_logger(mediaSource.logger())
     , m_logIdentifier(mediaSource.nextSourceBufferLogIdentifier())
@@ -332,12 +332,14 @@ WTFLogChannel& SourceBufferPrivateGStreamer::logChannel() const
 }
 #endif
 
-RegisteredTrack SourceBufferPrivateGStreamer::registerTrack(TrackID preferredId, StreamType streamType)
+std::optional<RegisteredTrack> SourceBufferPrivateGStreamer::registerTrack(TrackID preferredId, StreamType streamType)
 {
     ASSERT(isMainThread());
 
-    RefPtr mediaSource = m_mediaSource.get();
-    ASSERT(mediaSource);
+    // MediaSource::stop() might have destroyed the MediaSourcePrivate/MediaSourcePrivateGStreamer.
+    RefPtr mediaSource = m_mediaSource;
+    if (!mediaSource)
+        return std::nullopt;
 
     return downcast<MediaSourcePrivateGStreamer>(mediaSource)->registerTrack(preferredId, streamType);
 }
@@ -346,8 +348,11 @@ void SourceBufferPrivateGStreamer::unregisterTrack(TrackID trackId)
 {
     ASSERT(isMainThread());
 
-    RefPtr mediaSource = m_mediaSource.get();
-    ASSERT(mediaSource);
+    RefPtr mediaSource = m_mediaSource;
+
+    // MediaSource::stop() might have destroyed the MediaSourcePrivate/MediaSourcePrivateGStreamer. In that case, do nothing.
+    if (!mediaSource)
+        return;
 
     downcast<MediaSourcePrivateGStreamer>(mediaSource)->unregisterTrack(trackId);
 }

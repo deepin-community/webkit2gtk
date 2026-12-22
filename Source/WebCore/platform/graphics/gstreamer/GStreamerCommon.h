@@ -95,7 +95,6 @@ bool doCapsHaveType(const GstCaps*, ASCIILiteral);
 bool areEncryptedCaps(const GstCaps*);
 Vector<String> extractGStreamerOptionsFromCommandLine();
 void setGStreamerOptionsFromUIProcess(Vector<String>&&);
-bool ensureGStreamerInitializedNonWebProcess();
 bool ensureGStreamerInitialized();
 void registerWebKitGStreamerElements();
 void registerWebKitGStreamerVideoEncoder();
@@ -251,7 +250,7 @@ public:
 private:
     GstVideoFrame m_frame;
     GstVideoAlignment m_alignment;
-    std::array<size_t, GST_VIDEO_MAX_PLANES> m_planeSizes { };
+    std::array<size_t, GST_VIDEO_MAX_PLANES> m_planeHeights { };
 };
 
 class GstMappedAudioBuffer {
@@ -265,7 +264,7 @@ public:
     GstAudioBuffer* get();
     GstAudioInfo* info();
 
-    template<typename T> Vector<std::span<T>> samples(size_t offset) const;
+    template<typename T> Vector<Vector<T>> samples(size_t frameOffset) const;
 
     explicit operator bool() const { return m_isValid; }
 

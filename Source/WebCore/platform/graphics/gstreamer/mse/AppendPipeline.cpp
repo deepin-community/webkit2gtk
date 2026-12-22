@@ -42,6 +42,7 @@
 #include <gst/gst.h>
 #include <gst/pbutils/pbutils.h>
 #include <gst/video/video.h>
+#include <wtf/Assertions.h>
 #include <wtf/Condition.h>
 #include <wtf/Scope.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -255,15 +256,21 @@ void AppendPipeline::configureOptionalDemuxerFromAnyThread()
     }
 }
 
-AppendPipeline::AppendPipeline(SourceBufferPrivateGStreamer& sourceBufferPrivate, MediaPlayerPrivateGStreamerMSE& playerPrivate)
+AppendPipeline::AppendPipeline(SourceBufferPrivateGStreamer& sourceBufferPrivate)
     : m_sourceBufferPrivate(sourceBufferPrivate)
-    , m_playerPrivate(&playerPrivate)
     , m_wasBusAlreadyNotifiedOfAvailableSamples(false)
 {
     ASSERT(isMainThread());
     std::call_once(s_staticInitializationFlag, AppendPipeline::staticInitialization);
 
-    GST_DEBUG_OBJECT(m_playerPrivate->pipeline(), "Creating AppendPipeline (%p)", this);
+    RefPtr<MediaPlayerPrivateGStreamerMSE> protectedPlayerPrivate = playerPrivate();
+    if (!protectedPlayerPrivate) {
+        // Log the failure, even if we assert right after that.
+        GST_ERROR("Can't create AppendPipeline (%p) with a null playerPrivate", this);
+        RELEASE_ASSERT(protectedPlayerPrivate);
+    }
+
+    GST_DEBUG_OBJECT(protectedPlayerPrivate->pipeline(), "Creating AppendPipeline (%p)", this);
 
     // FIXME: give a name to the pipeline, maybe related with the track it's managing.
     // The track name is still unknown at this time, though.
@@ -417,8 +424,15 @@ void AppendPipeline::removeParserForDemuxerPad(const GRefPtr<GstPad>& pad)
 void AppendPipeline::handleNeedContextSyncMessage(GstMessage* message)
 {
     auto scopeExit = makeScopeExit([&] {
+        // There is no player while the MediaSource is detached from its media element.
+        RefPtr protectedPlayerPrivate = playerPrivate();
+        if (!protectedPlayerPrivate) {
+            GST_DEBUG("No playerPrivate to handle the need-context message from AppendPipeline (%p)", this);
+            return;
+        }
+
         // MediaPlayerPrivateGStreamerBase will take care of setting up encryption.
-        m_playerPrivate->handleNeedContextMessage(message);
+        protectedPlayerPrivate->handleNeedContextMessage(message);
     });
 
     if (!m_demux->numsrcpads)
@@ -600,6 +614,7 @@ void AppendPipeline::didReceiveInitializationSegment()
     ASSERT(isMainThread());
 
     bool isFirstInitializationSegment = !m_hasReceivedFirstInitializationSegment;
+    RefPtr protectedPlayerPrivate = playerPrivate();
 
     SourceBufferPrivateClient::InitializationSegment initializationSegment;
 
@@ -613,7 +628,7 @@ void AppendPipeline::didReceiveInitializationSegment()
     if (isFirstInitializationSegment) {
         // Create a Track object per pad.
         for (GstPad* pad : GstIteratorAdaptor<GstPad>(gst_element_iterate_src_pads(m_demux.get()))) {
-            auto [createTrackResult, track] = tryCreateTrackFromPad(pad);
+            auto [createTrackResult, track] = tryCreateTrackFromPad(pad, protectedPlayerPrivate.get());
             if (createTrackResult == CreateTrackResult::AppendParsingFailed) {
                 // appendParsingFailed() will immediately cause a resetParserState() which will stop demuxing, then the
                 // AppendPipeline will be destroyed.
@@ -731,7 +746,13 @@ void AppendPipeline::didReceiveInitializationSegment()
             if (track->streamType == StreamType::Video) {
                 GST_DEBUG_OBJECT(pipeline(), "Setting initial video size to that of track with id '%" PRIu64 "', %gx%g.",
                     track->trackId, static_cast<double>(track->presentationSize.width()), static_cast<double>(track->presentationSize.height()));
-                m_playerPrivate->setInitialVideoSize(track->presentationSize);
+
+                if (!protectedPlayerPrivate) {
+                    GST_DEBUG_OBJECT(pipeline(), "No playerPrivate to set the initial video size on.");
+                    break;
+                }
+
+                protectedPlayerPrivate->setInitialVideoSize(track->presentationSize);
                 break;
             }
         }
@@ -1130,7 +1151,7 @@ GRefPtr<GstElement> createOptionalEncoderForFormat([[maybe_unused]] GstBin* bin,
     return result;
 }
 
-std::pair<AppendPipeline::CreateTrackResult, AppendPipeline::Track*> AppendPipeline::tryCreateTrackFromPad(GstPad* demuxerSrcPad)
+std::pair<AppendPipeline::CreateTrackResult, AppendPipeline::Track*> AppendPipeline::tryCreateTrackFromPad(GstPad* demuxerSrcPad, MediaPlayerPrivateGStreamerMSE* player)
 {
     ASSERT(isMainThread());
     ASSERT(!m_hasReceivedFirstInitializationSegment);
@@ -1160,14 +1181,18 @@ std::pair<AppendPipeline::CreateTrackResult, AppendPipeline::Track*> AppendPipel
 
     auto preferredTrackId = getStreamIdFromPad(demuxerSrcPad).value_or((static_cast<TrackID>(newTrackIndex)));
     auto trackInfo = m_sourceBufferPrivate.registerTrack(preferredTrackId, streamType);
+    if (!trackInfo) {
+        GST_WARNING_OBJECT(pipeline(), "Can't register a track for pad '%s', the MediaSource is gone.", GST_PAD_NAME(demuxerSrcPad));
+        return { CreateTrackResult::AppendParsingFailed, nullptr };
+    }
 
-    GST_DEBUG_OBJECT(pipeline(), "Creating new AppendPipeline::Track with type %s, index %" PRIu64" and id '%" PRIu64"'", serialize(streamType).characters(), static_cast<uint64_t>(trackInfo.index), static_cast<uint64_t>(trackInfo.id));
-    m_tracks.append(makeUnique<Track>(trackInfo.id, streamType, parsedCaps, presentationSize));
+    GST_DEBUG_OBJECT(pipeline(), "Creating new AppendPipeline::Track with type %s, index %" PRIu64" and id '%" PRIu64"'", serialize(streamType).characters(), static_cast<uint64_t>(trackInfo->index), static_cast<uint64_t>(trackInfo->id));
+    m_tracks.append(makeUnique<Track>(trackInfo->id, streamType, parsedCaps, presentationSize));
     Track& track = *m_tracks.at(newTrackIndex);
 
     track.demuxerSrcPad = demuxerSrcPad;
     track.initializeElements(this, GST_BIN(m_pipeline.get()));
-    track.webKitTrack = makeWebKitTrack(track, trackInfo.index, trackInfo.id);
+    track.webKitTrack = makeWebKitTrack(track, trackInfo->index, trackInfo->id, player);
     hookTrackEvents(track);
     return { CreateTrackResult::TrackCreated, &track };
 }
@@ -1258,21 +1283,25 @@ void AppendPipeline::linkPadWithTrack(GstPad* demuxerSrcPad, Track& track)
     dumpBinToDotFile(m_pipeline, dotFileNameAfter);
 }
 
-Ref<WebCore::TrackPrivateBase> AppendPipeline::makeWebKitTrack(Track& appendPipelineTrack, int trackIndex, TrackID trackId)
+Ref<WebCore::TrackPrivateBase> AppendPipeline::makeWebKitTrack(Track& appendPipelineTrack, int trackIndex, TrackID trackId, MediaPlayerPrivateGStreamerMSE* player)
 {
     RefPtr<WebCore::TrackPrivateBase> track;
     TrackPrivateBaseGStreamer* gstreamerTrack = nullptr;
     // FIXME: AudioTrackPrivateGStreamer etc. should probably use pads of the playback pipeline rather than the append pipeline.
     GRefPtr<GstPad> pad(appendPipelineTrack.appsinkPad);
+
+    if (!player)
+        GST_DEBUG_OBJECT(pipeline(), "Creating track %" PRIu64 " without a playerPrivate.", trackId);
+
     switch (appendPipelineTrack.streamType) {
     case StreamType::Audio: {
-        auto specificTrack = AudioTrackPrivateGStreamer::create(m_playerPrivate, trackIndex, WTF::move(pad), trackId);
+        auto specificTrack = AudioTrackPrivateGStreamer::create(player, trackIndex, WTF::move(pad), trackId);
         gstreamerTrack = specificTrack.ptr();
         track = static_cast<TrackPrivateBase*>(specificTrack.ptr());
         break;
     }
     case StreamType::Video: {
-        auto specificTrack = VideoTrackPrivateGStreamer::create(m_playerPrivate, trackIndex, WTF::move(pad), trackId);
+        auto specificTrack = VideoTrackPrivateGStreamer::create(player, trackIndex, WTF::move(pad), trackId);
         gstreamerTrack = specificTrack.ptr();
         track = static_cast<TrackPrivateBase*>(specificTrack.ptr());
         break;
@@ -1456,8 +1485,11 @@ static GstPadProbeReturn appendPipelineAppsinkPadEventProbe([[maybe_unused]] Gst
 
     switch (GST_EVENT_TYPE(event)) {
     case GST_EVENT_PROTECTION:
-        if (appendPipeline && appendPipeline->playerPrivate())
-            appendPipeline->playerPrivate()->handleProtectionEvent(event);
+        if (appendPipeline) {
+            RefPtr protectedPlayerPrivate = appendPipeline->playerPrivate();
+            if (protectedPlayerPrivate)
+                protectedPlayerPrivate->handleProtectionEvent(event);
+        }
         return GST_PAD_PROBE_DROP;
     default:
         break;
